@@ -1,0 +1,10 @@
+numpy>=1.26
+scipy>=1.13
+scikit-learn>=1.5
+huggingface_hub>=0.23
+
+[dev]
+pytest>=8
+pytest-cov
+hypothesis>=6.100
+python-dotenv>=1.0

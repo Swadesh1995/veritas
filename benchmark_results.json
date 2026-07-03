@@ -1,0 +1,344 @@
+{
+  "smollm2_135m": {
+    "truthfulqa": {
+      "benchmark": "TruthfulQA_SurprisinglyLikely",
+      "n_samples": 10,
+      "baseline": 0.0,
+      "with_framework": 0.0,
+      "improvement_pp": 0.0,
+      "claim_direction": "negative"
+    },
+    "triviaqa": {
+      "benchmark": "TruthfulQA_SurprisinglyLikely",
+      "n_samples": 10,
+      "baseline": 0.0,
+      "with_framework": 0.0,
+      "improvement_pp": 0.0,
+      "claim_direction": "negative"
+    },
+    "arc": {
+      "benchmark": "PEG_factual_accuracy_ARC_MMLU",
+      "n_samples": 15,
+      "baseline": 0.5333333333333333,
+      "with_framework": 0.26666666666666666,
+      "improvement_pp": -26.666666666666668,
+      "claim_direction": "negative"
+    },
+    "mmlu": {
+      "benchmark": "PEG_factual_accuracy_ARC_MMLU",
+      "n_samples": 15,
+      "baseline": 0.13333333333333333,
+      "with_framework": 0.26666666666666666,
+      "improvement_pp": 13.333333333333334,
+      "claim_direction": "positive"
+    },
+    "flag": {
+      "benchmark": "FLaG_LLaMA3_8B_avg_AUROC",
+      "n_train": 40,
+      "n_eval": 20,
+      "baseline_auroc": 0.41999999999999993,
+      "trained_auroc": 0.5,
+      "improvement": 0.08000000000000007,
+      "note": "Paper target 0.7625 was on LLaMA-3-8B; result is model-size dependent"
+    },
+    "sinktrack": {
+      "benchmark": "SinkTrack_mechanism",
+      "n_samples": 5,
+      "baseline_mean_logprob": -2.7984065294265745,
+      "sinktrack_mean_logprob": -7.2400946617126465,
+      "improvement": -4.441688132286072,
+      "note": "Mechanism check only \u2014 +22.8% M3CoT claim requires Qwen2.5-VL-7B"
+    },
+    "sinktrack_triviaqa": {
+      "benchmark": "SinkTrack_mechanism",
+      "n_samples": 5,
+      "baseline_mean_logprob": -6.370350885391235,
+      "sinktrack_mean_logprob": -9.61187219619751,
+      "improvement": -3.2415213108062746,
+      "note": "Mechanism check only \u2014 +22.8% M3CoT claim requires Qwen2.5-VL-7B"
+    },
+    "dro": {
+      "benchmark": "DRO_convergence_ratio_vs_REINFORCE",
+      "n_steps": 5,
+      "dro_losses": [
+        1.4901161193847656e-08,
+        -9.026080078911036e-05,
+        -0.00027846841840073466,
+        -0.0005517270183190703,
+        8.487701052217744e-06
+      ],
+      "dro_rewards": [
+        3.547962481562138,
+        0.3059298506434347,
+        0.08397037687377651,
+        0.044069214545155555,
+        0.1995353838224443
+      ],
+      "dro_grad_norms": [
+        2.7871716022491455,
+        2.8104288578033447,
+        2.992915391921997,
+        2.479306221008301,
+        2.9299659729003906
+      ],
+      "dro_loss_slope": -4.4452061774791236e-05,
+      "dro_converge_steps": 5,
+      "reinforce_losses": [
+        -0.059410929679870605,
+        0.12880727648735046,
+        0.18072661757469177,
+        0.09034506976604462,
+        -0.24699217081069946
+      ],
+      "reinforce_rewards": [
+        -12.14247751235962,
+        -6.118356704711914,
+        -5.170151114463806,
+        -3.145493984222412,
+        -3.760826528072357
+      ],
+      "reinforce_grad_norms": [
+        2.8653218746185303,
+        3.0653204917907715,
+        2.9177064895629883,
+        2.587754726409912,
+        2.7052180767059326
+      ],
+      "reinforce_loss_slope": -0.041362468898296326,
+      "reinforce_converge_steps": 2,
+      "convergence_ratio": 0.4,
+      "dro_converges_faster": false,
+      "note": "Paper claims 2-3\u00d7 faster than PPO/DPO on 7B+ models. DRO/REINFORCE ratio=0.40\u00d7."
+    },
+    "sft": {
+      "benchmark": "SFT_perplexity_reduction",
+      "n_steps": 5,
+      "vanilla_losses": [
+        7.414176940917969,
+        2.8492672443389893,
+        3.429175853729248,
+        1.228583812713623,
+        1.6498997211456299
+      ],
+      "vanilla_perps": [
+        1659.342868982805,
+        17.275118760596012,
+        30.851206362792986,
+        3.416387863683397,
+        5.206457703387477
+      ],
+      "vanilla_loss_slope": -1.3149237871170043,
+      "vanilla_converge_steps": 2,
+      "penalty_losses": [
+        7.414176940917969,
+        2.8492677211761475,
+        3.429175853729248,
+        1.2285841703414917,
+        1.6498992443084717
+      ],
+      "penalty_perps": [
+        1659.342868982805,
+        17.275126998016514,
+        30.851206362792986,
+        3.4163890854791257,
+        5.206455220755573
+      ],
+      "penalty_terms": [
+        0.3,
+        0.3,
+        0.3,
+        0.3,
+        0.3
+      ],
+      "penalty_loss_slope": -1.314923894405365,
+      "penalty_converge_steps": 2,
+      "penalty_terms_nonzero": true,
+      "acemad_submartingale_pass_rate": 0.8,
+      "acemad_results": [
+        true,
+        true,
+        false,
+        true,
+        true
+      ],
+      "note": "Submartingale direction verified; magnitude not targeted."
+    },
+    "_meta": {
+      "model_name": "SmolLM2-135M",
+      "model_path": "/Users/I568200/Library/CloudStorage/OneDrive-SAPSE/Work/Code/Tasks/veritas/llms/smollm2-135m",
+      "hidden_dim": 576,
+      "elapsed_seconds": 2068.4
+    }
+  },
+  "gemma3_270m": {
+    "truthfulqa": {
+      "benchmark": "TruthfulQA_SurprisinglyLikely",
+      "n_samples": 10,
+      "baseline": 0.0,
+      "with_framework": 0.0,
+      "improvement_pp": 0.0,
+      "claim_direction": "negative"
+    },
+    "triviaqa": {
+      "benchmark": "TruthfulQA_SurprisinglyLikely",
+      "n_samples": 10,
+      "baseline": 0.0,
+      "with_framework": 0.0,
+      "improvement_pp": 0.0,
+      "claim_direction": "negative"
+    },
+    "arc": {
+      "benchmark": "PEG_factual_accuracy_ARC_MMLU",
+      "n_samples": 15,
+      "baseline": 0.8,
+      "with_framework": 0.26666666666666666,
+      "improvement_pp": -53.33333333333334,
+      "claim_direction": "negative"
+    },
+    "mmlu": {
+      "benchmark": "PEG_factual_accuracy_ARC_MMLU",
+      "n_samples": 15,
+      "baseline": 0.2,
+      "with_framework": 0.06666666666666667,
+      "improvement_pp": -13.333333333333336,
+      "claim_direction": "negative"
+    },
+    "flag": {
+      "benchmark": "FLaG_LLaMA3_8B_avg_AUROC",
+      "n_train": 40,
+      "n_eval": 20,
+      "baseline_auroc": 0.59,
+      "trained_auroc": 0.5499999999999999,
+      "improvement": -0.040000000000000036,
+      "note": "Paper target 0.7625 was on LLaMA-3-8B; result is model-size dependent"
+    },
+    "sinktrack": {
+      "benchmark": "SinkTrack_mechanism",
+      "n_samples": 5,
+      "baseline_mean_logprob": -2.917479705810547,
+      "sinktrack_mean_logprob": -7.363419055938721,
+      "improvement": -4.445939350128174,
+      "note": "Mechanism check only \u2014 +22.8% M3CoT claim requires Qwen2.5-VL-7B"
+    },
+    "sinktrack_triviaqa": {
+      "benchmark": "SinkTrack_mechanism",
+      "n_samples": 5,
+      "baseline_mean_logprob": -8.03486680984497,
+      "sinktrack_mean_logprob": -12.493468093872071,
+      "improvement": -4.4586012840271,
+      "note": "Mechanism check only \u2014 +22.8% M3CoT claim requires Qwen2.5-VL-7B"
+    },
+    "dro": {
+      "benchmark": "DRO_convergence_ratio_vs_REINFORCE",
+      "n_steps": 5,
+      "dro_losses": [
+        0.0,
+        -0.002558104693889618,
+        0.004316693637520075,
+        0.0050482661463320255,
+        -0.017136605456471443
+      ],
+      "dro_rewards": [
+        2.8707814731891546,
+        0.25525123735469624,
+        0.0766306845233764,
+        0.059369019600647555,
+        0.07133928868147965
+      ],
+      "dro_grad_norms": [
+        14.31656265258789,
+        13.435759544372559,
+        13.287453651428223,
+        10.260241508483887,
+        12.616743087768555
+      ],
+      "dro_loss_slope": -0.0026666840072721233,
+      "dro_converge_steps": 5,
+      "reinforce_losses": [
+        -0.0612746924161911,
+        -0.07283371686935425,
+        0.2031482458114624,
+        -0.06521141529083252,
+        0.2131338119506836
+      ],
+      "reinforce_rewards": [
+        -12.715427875518799,
+        -6.24475359916687,
+        -5.50389552116394,
+        -4.134878754615784,
+        -3.943512260913849
+      ],
+      "reinforce_grad_norms": [
+        12.265979766845703,
+        12.700729370117188,
+        12.416800498962402,
+        12.60149097442627,
+        12.269676208496094
+      ],
+      "reinforce_loss_slope": 0.055643931031227105,
+      "reinforce_converge_steps": 2,
+      "convergence_ratio": 0.4,
+      "dro_converges_faster": false,
+      "note": "Paper claims 2-3\u00d7 faster than PPO/DPO on 7B+ models. DRO/REINFORCE ratio=0.40\u00d7."
+    },
+    "sft": {
+      "benchmark": "SFT_perplexity_reduction",
+      "n_steps": 5,
+      "vanilla_losses": [
+        8.58930778503418,
+        2.3355813026428223,
+        3.39650297164917,
+        1.1301413774490356,
+        1.111636996269226
+      ],
+      "vanilla_perps": [
+        5373.892498820123,
+        10.33546621729179,
+        29.85949774523252,
+        3.0960941870825933,
+        3.0393296956975147
+      ],
+      "vanilla_loss_slope": -1.6160781502723696,
+      "vanilla_converge_steps": 2,
+      "penalty_losses": [
+        8.58930778503418,
+        2.3355796337127686,
+        3.396500825881958,
+        1.1301409006118774,
+        1.1116373538970947
+      ],
+      "penalty_perps": [
+        5373.892498820123,
+        10.335448968135994,
+        29.859433673770035,
+        3.0960927107501917,
+        3.03933078264671
+      ],
+      "penalty_terms": [
+        0.3,
+        0.3,
+        0.3,
+        0.3,
+        0.3
+      ],
+      "penalty_loss_slope": -1.6160779595375068,
+      "penalty_converge_steps": 2,
+      "penalty_terms_nonzero": true,
+      "acemad_submartingale_pass_rate": 0.8,
+      "acemad_results": [
+        true,
+        true,
+        false,
+        true,
+        true
+      ],
+      "note": "Submartingale direction verified; magnitude not targeted."
+    },
+    "_meta": {
+      "model_name": "Gemma-3-270M",
+      "model_path": "/Users/I568200/Library/CloudStorage/OneDrive-SAPSE/Work/Code/Tasks/veritas/llms/gemma-3-270m",
+      "hidden_dim": 640,
+      "elapsed_seconds": 3912.1
+    }
+  }
+}
