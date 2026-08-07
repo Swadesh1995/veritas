@@ -1,25 +1,38 @@
 [build-system]
-requires = ["setuptools>=70"]
+requires = ["setuptools==83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "veritas"
 version = "0.1.0"
 description = "VERITAS: Verified Elicitation and Reasoning Incentive Training Alignment System"
-requires-python = ">=3.12"
+requires-python = "==3.14.6"
 dependencies = [
-    "numpy>=1.26",
-    "scipy>=1.13",
-    "scikit-learn>=1.5",
-    "huggingface_hub>=0.23",
+    "numpy==2.5.1",
+    "scipy==1.18.0",
+    "scikit-learn==1.9.0",
+    "huggingface_hub==1.24.0",
+    "torch==2.13.0",
+    "transformers==5.14.1",
+    "tokenizers==0.22.2",
+    "datasets==5.0.0",
+    "tqdm==4.69.0",
+    "sap-cloud-sdk==0.38.0",
+    "litellm==1.93.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-cov", "hypothesis>=6.100", "python-dotenv>=1.0"]
+dev = [
+    "pytest==9.1.1",
+    "pytest-cov==7.1.0",
+    "pytest-sugar==1.1.1",
+    "hypothesis==6.161.1",
+    "python-dotenv==1.2.2",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["integration: requires HF_ACCESS_TOKEN"]
+markers = ["integration: exercises real HuggingFace models on the local machine"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

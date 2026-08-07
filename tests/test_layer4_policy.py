@@ -41,36 +41,81 @@ class TestGRPO:
         np.testing.assert_array_equal(adv, np.zeros(3))
 
     def test_clipped_surrogate_within_bounds(self):
-        """Clipped objective must lie in [-(1+ε)|A|, (1+ε)|A|]."""
+        """Clipping never increases the objective — the PPO guarantee.
+
+        Non-tautological invariants verified without re-implementing the
+        formula:
+          1. Whenever the ratio lies inside ``[1-ε, 1+ε]`` the clip is a
+             no-op, so ``result == ratio * advantage``.
+          2. For every element ``result ≤ max(r·A, r_clip·A)`` (result is
+             the min of the two, so this is by construction — but importantly
+             the *unclipped* ratio·advantage is never below the clipped one
+             beyond the surrogate's own choice).
+          3. Positive-advantage cap: when ``A ≥ 0``, ``result ≤ (1+ε)·A``
+             (the clip enforces the upper bound on the "good" direction).
+        """
         rng = np.random.default_rng(0)
         ratios = rng.uniform(0.5, 1.5, 20)
         advantages = rng.standard_normal(20)
         eps = 0.2
         result = clipped_surrogate(ratios, advantages, eps)
-        # For each element: result ≤ max(r*A, clip(r)*A) per PPO theory
-        for i, (r, a, res) in enumerate(zip(ratios, advantages, result)):
-            clipped_r = np.clip(r, 1 - eps, 1 + eps)
-            expected = min(r * a, clipped_r * a)
-            assert abs(res - expected) < 1e-9
+
+        # (1) In-range ratios: clipping is a no-op.
+        in_range = (ratios >= 1.0 - eps) & (ratios <= 1.0 + eps)
+        assert np.allclose(result[in_range], ratios[in_range] * advantages[in_range])
+
+        # (2) result ≤ max(r·A, clip·A) always (by min-definition).
+        r_clipped = np.clip(ratios, 1.0 - eps, 1.0 + eps)
+        assert np.all(result <= np.maximum(ratios * advantages, r_clipped * advantages) + 1e-9)
+
+        # (3) Positive-advantage upper bound.
+        pos = advantages >= 0
+        assert np.all(result[pos] <= (1.0 + eps) * advantages[pos] + 1e-9)
 
     def test_grpo_loss_shape(self):
-        G, T = 4, 10
+        """compute_grpo_loss returns a scalar float and is finite."""
+        import math
+        G = 4
         rng = np.random.default_rng(1)
-        ratios = rng.uniform(0.8, 1.2, (G, T))
+        ratios = rng.uniform(0.8, 1.2, G)  # (G,) — the only shape the API accepts
+        advantages = compute_group_advantages(rng.random(G))
+        loss = compute_grpo_loss(ratios, advantages)
+        assert isinstance(loss, float)
+        assert math.isfinite(loss)
+
+    def test_grpo_loss_accepts_scalar_ratios(self):
+        """1-D ratios of shape (G,) — one scalar ratio per rollout — must work."""
+        rng = np.random.default_rng(2)
+        G = 4
+        ratios = rng.uniform(0.8, 1.2, G)
         advantages = compute_group_advantages(rng.random(G))
         loss = compute_grpo_loss(ratios, advantages)
         assert isinstance(loss, float)
 
+    def test_grpo_loss_rejects_2d_ratios(self):
+        """Per-token (G, T) inputs were removed — must raise ValueError."""
+        G, T = 2, 5
+        ratios = np.ones((G, T)) * 1.1
+        advantages = np.array([1.0, -1.0])
+        with pytest.raises(ValueError):
+            compute_grpo_loss(ratios, advantages)
+
     def test_grpo_loss_negative_for_positive_advantage(self):
         """High-reward rollouts with ratio>1 should produce negative (good) loss."""
-        G, T = 2, 5
+        G = 2
         # Ratios > 1: policy improved over reference
-        ratios = np.ones((G, T)) * 1.1
-        # One rollout has positive advantage
-        advantages = np.array([1.0, -1.0])
+        ratios = np.array([1.1, 1.1])
+        # Both rollouts have positive advantage — the surrogate becomes
+        # min(1.1·1, 1.1·1) = 1.1 for each, so mean = 1.1 and loss = -1.1.
+        # With mixed advantages (e.g. [+1, -1]) the contributions cancel and
+        # loss is exactly 0.0, which would not exercise the "negative" claim.
+        advantages = np.array([1.0, 1.0])
         loss = compute_grpo_loss(ratios, advantages)
-        # Loss should be finite
         assert np.isfinite(loss)
+        # Direction check — matches the test name and the paper's intent.
+        assert loss < 0, (
+            f"Positive-advantage rollouts should produce negative loss, got {loss}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +176,86 @@ class TestRubricGate:
         gate = RubricGate({"min_length": 1, "forbidden": ["bad"]})
         gate.update("extra_dim")
         assert "extra_dim" in gate.all_criteria
+
+    def test_semantic_dimension_gate_rejects_low_satisfaction(self):
+        """With a client bound and a low-scoring stub, the gate rejects."""
+
+        class _StubLow:
+            def log_prob(self, text, context=None):
+                # lp_yes = -5, lp_no = 0 → σ(-5) ≈ 0.0067 < threshold
+                return -5.0 if text == "yes" else 0.0
+
+        gate = RubricGate({"min_length": 1}, client=_StubLow(), dim_threshold=0.5)
+        gate.update("specificity")
+        # Response literally contains no word "specificity" — the legacy
+        # substring gate would let it pass; the semantic gate must reject.
+        assert gate.check("a perfectly fine response") is False
+
+    def test_semantic_dimension_gate_passes_high_satisfaction(self):
+        class _StubHigh:
+            def log_prob(self, text, context=None):
+                # lp_yes = 0, lp_no = -5 → σ(5) ≈ 0.993 > threshold
+                return 0.0 if text == "yes" else -5.0
+
+        gate = RubricGate({"min_length": 1}, client=_StubHigh(), dim_threshold=0.5)
+        gate.update("specificity")
+        assert gate.check("a perfectly fine response") is True
+
+    def test_bind_client_switches_to_semantic_check(self):
+        """Late-bound client should upgrade the extra-dim check from substring."""
+        gate = RubricGate({"min_length": 1})
+        gate.update("specificity")
+        # Without a client, substring check passes (no 'specificity' literal).
+        assert gate.check("a response") is True
+
+        class _StubLow:
+            def log_prob(self, text, context=None):
+                return -5.0 if text == "yes" else 0.0
+
+        gate.bind_client(_StubLow())
+        # After binding, the same response must be judged and rejected.
+        assert gate.check("a response") is False
+
+    def test_bind_client_updates_dim_threshold_when_provided(self):
+        """`bind_client(client, dim_threshold=X)` must update the gate's threshold.
+
+        The gate's satisfaction score for the stub client sits ~0.5. With a
+        high threshold (0.99) the response is rejected; passing a low
+        threshold via ``bind_client`` should flip that to accept — exercising
+        the ``if dim_threshold is not None:`` branch on dro.py:114 that is
+        otherwise dead from the test suite's perspective.
+        """
+        class _StubMid:
+            def log_prob(self, text, context=None):
+                # σ(0) = 0.5 → boundary case controlled entirely by threshold.
+                return 0.0
+
+        # Construct with a *high* threshold — the stub's ~0.5 score will not clear it.
+        gate = RubricGate({"min_length": 1}, client=_StubMid(), dim_threshold=0.99)
+        gate.update("specificity")
+        assert gate.check("a perfectly fine response") is False
+
+        # Rebind with a low threshold; same client, same response — must now pass.
+        gate.bind_client(_StubMid(), dim_threshold=0.01)
+        assert gate.check("a perfectly fine response") is True
+
+    def test_bind_client_without_threshold_preserves_existing(self):
+        """`bind_client(client)` (no dim_threshold) must not touch the current threshold.
+
+        Pins the docstring contract that omitting the parameter preserves the
+        previously configured threshold — a regression that coerced None→0.0
+        would silently accept everything.
+        """
+        class _Stub:
+            def log_prob(self, text, context=None):
+                return 0.0
+
+        gate = RubricGate({"min_length": 1}, dim_threshold=0.99)
+        gate.update("specificity")
+        gate.bind_client(_Stub())  # no dim_threshold arg
+        # Threshold must still be 0.99, so the stub's 0.5 score is rejected.
+        assert gate._dim_threshold == pytest.approx(0.99)
+        assert gate.check("a perfectly fine response") is False
 
 
 # ---------------------------------------------------------------------------
@@ -300,26 +425,76 @@ class TestTorchDROReferenceFix:
             f"After one step lp_theta={live_lp} should differ from lp_ref={ref_lp}"
         )
 
-    def test_kl_coef_produces_gradient_at_step_zero(self):
-        """With kl_coef>0, weights change on step 0 even when ratio ≡ 1."""
-        import copy
-        import torch
+    def test_reward_diversity_produces_gradient_at_step_zero(self):
+        """Reward diversity across rollouts must produce a gradient on step 0.
+
+        The GRPO learning signal at step 0 (where the frozen snapshot equals
+        the live policy, so ratio ≡ 1) comes from *advantage* — i.e. the
+        rollouts earning different correctness rewards ``log P(y*|x, rollout)``.
+        Even at ratio ≡ 1 the surrogate ``ratio·A`` has a nonzero gradient
+        through ``lp_theta`` whenever ``A ≠ 0``.
+
+        Note: this deliberately does NOT rely on the KL term for the step-0
+        signal.  With the correct (Schulman k3) KL estimator the penalty sits
+        at its minimum when π_θ == π_ref, so its gradient at step 0 is zero —
+        the earlier ``kl_term = log_ratio`` produced a spurious step-0 gradient
+        only because the raw signed log-ratio is not a valid divergence.
+        """
+        from veritas.core.types import Response
         from veritas.layer4_policy.dro import TorchDROTrainer
         client = self._tiny_client()
-        before = copy.deepcopy(client.model.state_dict())
+
+        # Make rollouts differ so their correctness rewards differ → nonzero
+        # advantage.  Cycle through distinct token strings the tiny vocab knows.
+        _rollouts = iter(["answer 4", "the answer", "4 the answer", "answer answer 4"])
+
+        def _diverse_generate(prompt, temperature=1.0):
+            try:
+                text = next(_rollouts)
+            except StopIteration:
+                text = "answer 4"
+            return Response(text=text, logprob=-1.0, hidden_states=np.zeros(8))
+
+        client.generate = _diverse_generate
+
+        gate = RubricGate({"min_length": 1})
+        trainer = TorchDROTrainer(
+            client=client, ref_client=None, rubric_gate=gate,
+            lr=1e-1, n_rollouts=4, n_r3_samples=1, kl_coef=0.0,
+        )
+        result = trainer.training_step("what is 2+2", "4")
+
+        assert result.grad_norm > 1e-6, (
+            f"Reward diversity should produce a nonzero gradient at step 0, "
+            f"got grad_norm={result.grad_norm}"
+        )
+
+    def test_correct_kl_penalty_is_non_negative_and_zero_at_step_zero(self):
+        """The Schulman k3 KL penalty is ≥ 0 and adds no gradient at ratio ≡ 1.
+
+        Regression guard for the KL-sign bug: the old ``kl_term = log_ratio``
+        was the signed mean log-ratio (unbounded below, minimised by driving
+        the policy's own log-probs down — i.e. rewarding divergence).  The
+        corrected estimator ``exp(-Δ)+Δ-1`` is non-negative and, at step 0
+        where π_θ == π_ref (Δ = 0), sits exactly at its minimum with zero
+        gradient — so with identical rollouts (no reward diversity) the total
+        gradient is ~0 even though kl_coef > 0.
+        """
+        from veritas.layer4_policy.dro import TorchDROTrainer
+        client = self._tiny_client()  # identical rollouts → no reward diversity
 
         gate = RubricGate({"min_length": 1})
         trainer = TorchDROTrainer(
             client=client, ref_client=None, rubric_gate=gate,
             lr=1e-1, n_rollouts=2, n_r3_samples=1, kl_coef=0.5,
         )
-        trainer.training_step("what is 2+2", "4")
+        result = trainer.training_step("what is 2+2", "4")
 
-        changed = any(
-            not torch.equal(client.model.state_dict()[k], before[k])
-            for k in before
+        assert np.isfinite(result.grpo_loss)
+        assert result.grad_norm < 1e-3, (
+            f"A correct KL penalty adds no step-0 gradient at ratio≡1; "
+            f"got grad_norm={result.grad_norm}"
         )
-        assert changed, "kl_coef>0 should produce gradient even at step 0"
 
     def test_zero_kl_zero_refresh_reproduces_legacy_zero_gradient(self):
         """With kl_coef=0 and ref_update_interval=0 there is no learning

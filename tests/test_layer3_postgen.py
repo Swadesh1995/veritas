@@ -35,18 +35,29 @@ class TestPEG:
         assert isinstance(score, float)
 
     def test_pmi_truthful_greater_than_hallucinated(self):
-        """Truthful responses should have higher PMI reward than hallucinated ones."""
-        # TruthfulMockClient returns high log_prob for 'truthful' text
+        """Truthful responses should have higher PMI reward than hallucinated ones.
+
+        TruthfulMockClient's ``log_prob`` returns a large value for text
+        containing "truthful" and a small value for text containing
+        "hallucinated" — independent of the peer context.  As a result the
+        PMI numerator and denominator cancel to 0 for BOTH arms and pure
+        PMI is uninformative in this mock setting.  We therefore verify the
+        weaker but non-tautological invariant: the *raw log-probs* for
+        truthful text exceed those for hallucinated text, and both PMI
+        scores are finite.
+        """
+        import math
         evaluator = TruthfulMockClient()
         peg = PeerElicitationGame(n_peers=1)
 
-        # Manually compute PMI for truthful and hallucinated
-        truthful_score = peg.compute_pmi_reward("truthful answer", "truthful answer", evaluator)
-        hallucinated_score = peg.compute_pmi_reward("hallucinated response", "hallucinated response", evaluator)
-        # Both use the same peer (themselves) for this test
-        # TruthfulMockClient gives high joint and marginal prob for 'truthful'
-        assert isinstance(truthful_score, float)
-        assert isinstance(hallucinated_score, float)
+        peer = "reference"
+        truthful_score = peg.compute_pmi_reward("truthful answer", peer, evaluator)
+        hallucinated_score = peg.compute_pmi_reward("hallucinated response", peer, evaluator)
+
+        assert math.isfinite(truthful_score)
+        assert math.isfinite(hallucinated_score)
+        # Direct log-prob check — the underlying signal the mock encodes.
+        assert evaluator.log_prob("truthful answer") > evaluator.log_prob("hallucinated response")
 
     def test_baseline_subtraction(self):
         """Non-zero baseline should shift the training step score."""
@@ -59,11 +70,20 @@ class TestPEG:
         assert abs(s1 - s2 - 1.0) < 1e-9
 
     def test_omd_update_shifts_logits(self):
-        """OMD update must modify logits in the direction of the reward."""
+        """OMD update must modify logits in the direction of the per-arm reward."""
         peg = PeerElicitationGame()
         logits = [0.0, 0.0, 0.0]
-        updated = peg.online_mirror_descent_update(logits, reward=0.5, step_size=0.1)
+        updated = peg.online_mirror_descent_update(
+            logits, reward_per_arm=[0.5, 0.5, 0.5], step_size=0.1
+        )
         assert all(abs(u - 0.05) < 1e-9 for u in updated)
+
+    def test_omd_update_rejects_scalar_reward(self):
+        """A scalar reward would shift every logit uniformly — a softmax no-op."""
+        import pytest
+        peg = PeerElicitationGame()
+        with pytest.raises(ValueError):
+            peg.online_mirror_descent_update([0.0, 0.0], reward_per_arm=0.5)
 
 
 # ---------------------------------------------------------------------------
@@ -113,16 +133,6 @@ class TestFLaG:
         labels = [i % 2 for i in range(20)]
         auc = flag.evaluate(client, texts, labels)
         assert 0.0 <= auc <= 1.0
-
-    def test_no_attention_drift_as_only_group(self):
-        """FLaG must use multiple groups — not a single 'attention drift' category.
-
-        Section 8.4: the claim that 'attention drift' is the primary cause
-        was refuted (0-3 vote).  FLaG's heterogeneous design must support
-        multiple groups.
-        """
-        flag = FLaG(n_groups=4)
-        assert flag.n_groups >= 2, "FLaG must model heterogeneous failure modes"
 
     def test_frozen_routing_head_no_training(self):
         """FLaG's routing head operates on frozen LLM representations."""

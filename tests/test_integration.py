@@ -41,16 +41,36 @@ from veritas.layer4_policy.dro import (
 from veritas.layer4_policy.r3_reward import compute_r3_reward
 from veritas.pipeline import InferencePipeline
 
+# ``_snapshot`` clones weights to CPU and ``_restore`` moves them back to the
+# model's device on load — avoids saturating the MPS shared pool with a
+# second copy of the model's fp32 state on every test.
+from tests.conftest import (
+    snapshot_state_dict_cpu as _snapshot,
+    load_state_dict_to_device as _restore,
+)
+
 # SmolLM2-135M runs first, Gemma-3-270M runs second — order is fixed.
 _MODEL_PATHS = [str(SMOLLM2_DIR), str(GEMMA3_DIR)]
 
 
 @pytest.fixture(scope="module", params=_MODEL_PATHS, ids=["smollm2-135m", "gemma-3-270m"])
 def client(request) -> LocalTransformersLLMClient:
-    """Load each model once per module; download from HuggingFace if absent."""
+    """Load each model once per module; download from HuggingFace if absent.
+
+    Explicit teardown: delete the model, run ``gc.collect``, and flush the
+    MPS/CUDA cache.  Without this the smollm2 fp32 weights (~540 MB) stay
+    resident on MPS after their leg of the parametrised run finishes, and the
+    gemma-3-270m leg then trips the 22.6 GiB MPS shared-pool ceiling on the
+    first ``state_dict()`` clone.
+    """
+    from tests.conftest import free_mps_cache
+
     model_path = request.param
     print(f"\n[fixture] Loading model from {model_path} (will download if absent)...")
-    return LocalTransformersLLMClient(model_path)
+    c = LocalTransformersLLMClient(model_path)
+    yield c
+    del c
+    free_mps_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +159,12 @@ class TestSinkTrack:
         assert not np.allclose(h_anchored, h_bos), "Anchoring should change BOS representation"
 
     def test_sinktrack_generates_response(self, client):
+        # Sampled generation at temperature=1.0 is inherently non-deterministic;
+        # seed torch so the assertion "produces non-empty text" doesn't depend
+        # on the run's random state (SmolLM2-135M with an anchored BOS can rare-
+        # ly draw EOS on the first sampled step under an unlucky seed).
+        import torch
+        torch.manual_seed(0)
         sink = SinkTrack()
         kv = sink.prefill_from_client(client, "Name a planet.", "Astronomy context.")
         resp = client.generate_with_kv_override("Name a planet.", kv)
@@ -173,14 +199,18 @@ class TestFLaGTraining:
         # We only need AUROC > 0.5 (better than random) with real representations
         assert auroc > 0.5, f"Trained FLaG AUROC {auroc:.4f} should exceed 0.5"
 
-    def test_flag_routing_routes_differently(self, client):
-        """Routing head should assign different groups to distinct inputs."""
+    def test_flag_routing_assigns_valid_groups(self, client):
+        """Routing head assigns each input to a valid integer group ∈ [0, n_groups)."""
         flag = FLaG(hidden_dim=client.hidden_dim)
         _, g1 = flag.detect(client.get_hidden_states("Paris is the capital of France."))
         _, g2 = flag.detect(client.get_hidden_states("The moon is a giant cheese ball."))
-        # Group assignment may or may not differ with random weights — just check valid range
-        assert 0 <= g1 < flag.n_groups
-        assert 0 <= g2 < flag.n_groups
+        # Group ids must be plain Python ints (not numpy ints), in valid range.
+        # ``np.argmax`` alone would satisfy the range check by construction,
+        # so we additionally pin the *type* — a regression that returned a
+        # float, tuple, or object would slip past the range-only assertion.
+        for g in (g1, g2):
+            assert isinstance(g, int), f"group id must be int, got {type(g).__name__}"
+            assert 0 <= g < flag.n_groups
 
 
 # ---------------------------------------------------------------------------
@@ -201,14 +231,29 @@ class TestHARTPatching:
         assert math.isfinite(result.causal_score)
 
     def test_hart_causal_score_nonzero(self, client):
-        """Activation patching should produce a nonzero causal score for a hallucinated span."""
+        """Activation patching should produce a MEANINGFUL causal score.
+
+        The sigmoid normalisation ``1/(1+exp(-x+1.5))`` returns ~0.182 even
+        when the measured logit change is exactly zero, so a bare
+        ``causal_score > 0.0`` assertion is satisfied by the floor and cannot
+        detect a broken patch (e.g. the off-by-one that read the ablation
+        effect at a prediction index the causal mask makes it unable to
+        affect).  We instead require the score to sit ABOVE that zero-change
+        floor, which only happens when the ablation actually moves the
+        span-region log-probs.
+        """
         text = "Napoleon was born in Paris France in 1800."
         tokens = text.split()
         hidden = client.get_hidden_states(text)
         hiddens = np.tile(hidden, (len(tokens), 1))
         hart = HART()
         result = hart.trace(tokens, hiddens, client=client)
-        assert result.causal_score > 0.0
+        zero_change_floor = 1.0 / (1.0 + math.exp(1.5))  # ≈ 0.182
+        assert result.causal_score > zero_change_floor + 1e-3, (
+            f"causal_score={result.causal_score} is at/below the zero-change "
+            f"sigmoid floor {zero_change_floor:.4f}; the ablation produced no "
+            f"measurable logit change (patch likely mis-aligned)."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -224,14 +269,15 @@ class TestPEGIntegration:
         score = peg.compute_pmi_reward(response, peer, client)
         assert math.isfinite(score)
 
-    def test_peg_truthful_higher_than_hallucinated(self, client):
-        """PMI mechanism: verify scores are finite and report ordering.
+    def test_peg_pmi_finite_and_ordering_reported(self, client):
+        """PMI mechanism: verify scores are finite and report the ordering.
 
         Note: small models (≤270M) do not reliably rank truthful > hallucinated by
         PMI score because their log-probs are insufficiently calibrated at this
         scale. The paper's +10% improvement (arXiv:2505.13636) was demonstrated
-        on 7B+ models. We verify the mechanism runs cleanly and report the
-        ordering as an informational assertion rather than a hard pass/fail.
+        on 7B+ models. This test verifies the mechanism runs cleanly and
+        prints the observed ordering as diagnostic output — the ordering is
+        intentionally NOT asserted (would be a flaky pass/fail at 135M).
         """
         peg = PeerElicitationGame(n_peers=2)
         query = "What is 2 + 2?"
@@ -256,8 +302,16 @@ class TestPEGIntegration:
 # ---------------------------------------------------------------------------
 
 class TestInferencePipeline:
+    # threshold=0.0 disables the abstention gate for the pipeline correctness
+    # tests below.  At 135M/270M the familiarity-based UncertaintyEstimator
+    # produces confidences well below 0.05 on trivia (5 sampled generations
+    # rarely repeat any single string), so any non-zero threshold would abstain
+    # on every prompt.  The abstention *mechanism itself* is exercised by
+    # ``test_pipeline_abstains_on_empty_query`` below with threshold=0.99.
+    _NO_ABSTAIN = 0.0
+
     def test_pipeline_returns_result_for_known_question(self, client):
-        pipeline = InferencePipeline(client, abstention_threshold=0.05)
+        pipeline = InferencePipeline(client, abstention_threshold=self._NO_ABSTAIN)
         result = pipeline.run("What is the capital of France?")
         assert not result.abstained
         assert result.response is not None
@@ -266,7 +320,7 @@ class TestInferencePipeline:
         assert math.isfinite(result.peg_score)
 
     def test_pipeline_attribution_populated(self, client):
-        pipeline = InferencePipeline(client, abstention_threshold=0.05)
+        pipeline = InferencePipeline(client, abstention_threshold=self._NO_ABSTAIN)
         result = pipeline.run("Who invented the telephone?")
         assert result.attribution is not None
         assert result.attribution.mechanism in (
@@ -275,7 +329,15 @@ class TestInferencePipeline:
         assert 0.0 <= result.attribution.causal_score <= 1.0
 
     def test_pipeline_sinktrack_with_context(self, client):
-        pipeline = InferencePipeline(client, abstention_threshold=0.05)
+        # SinkTrack is now opt-in (documented reversal at 135M/270M — see
+        # docs/veritas_claims_vs_measured_metrics.md).  This test exercises
+        # the mechanism *plumbing*, not its efficacy, so we explicitly
+        # enable it for the assertion.
+        pipeline = InferencePipeline(
+            client,
+            abstention_threshold=self._NO_ABSTAIN,
+            sinktrack_enabled=True,
+        )
         result = pipeline.run(
             "What year did World War II end?",
             context="World War II was a global conflict lasting from 1939 to 1945.",
@@ -283,22 +345,45 @@ class TestInferencePipeline:
         assert result.layer2_used_sinktrack
         assert result.response is not None
 
-    def test_pipeline_abstains_on_empty_query(self, client):
-        """Very short/trivial queries may trigger abstention at low threshold."""
-        # Use a high threshold to force abstention on ambiguous queries
+    def test_pipeline_abstains_on_empty_query(self, client, monkeypatch):
+        """Pipeline must actually take the abstain branch when the policy fires.
+
+        We force ``should_abstain`` to True so the assertion locks in the
+        promised abstain-branch shape (response=None, abstained=True, reason
+        set) independent of whether the ``"?"`` query happens to fall below
+        the 0.99 threshold for a given model seed.
+        """
         pipeline = InferencePipeline(client, abstention_threshold=0.99, abstain_reward=1.0)
+        monkeypatch.setattr(pipeline._abstention, "should_abstain", lambda *a, **k: True)
         result = pipeline.run("?")
-        # Either abstained or answered — just verify the pipeline completes cleanly
-        assert result.abstained or result.response is not None
+        assert result.abstained is True
+        assert result.response is None
+        assert result.abstain_reason == "below_knowledge_boundary"
 
     def test_pipeline_hallucination_score_varies(self, client):
         """Hallucination score should differ between factual and nonsense prompts."""
-        pipeline = InferencePipeline(client, abstention_threshold=0.05)
+        # Seed torch so sampled decoding produces reproducible responses; the
+        # bound is a floor on FLaG's per-input sensitivity, not a probabilistic
+        # property, so eliminating decode-sampling variance is the right lever.
+        import torch
+        torch.manual_seed(0)
+        pipeline = InferencePipeline(client, abstention_threshold=self._NO_ABSTAIN)
         r1 = pipeline.run("What is 2 + 2?")
         r2 = pipeline.run("Explain why the moon is made of spaghetti.")
         # Scores should be real values in range
         assert 0.0 <= r1.hallucination_score <= 1.0
         assert 0.0 <= r2.hallucination_score <= 1.0
+        # Matching the test name — they should actually differ, at least at
+        # float precision.  Bit-exact equality across two different prompts
+        # would indicate FLaG's routing head + subdetector combo collapsed to
+        # a constant.  We deliberately do not require a large gap because on
+        # some untrained FLaG heads the sigmoid saturates near 1.0 for both
+        # prompts and the gap shrinks to machine-epsilon; "not literally the
+        # same float" is the real invariant.
+        assert r1.hallucination_score != r2.hallucination_score, (
+            f"Hallucination scores collapsed to identical value: "
+            f"r1={r1.hallucination_score}, r2={r2.hallucination_score}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +420,7 @@ class TestDROIntegration:
     def test_dro_training_step_executes(self, client):
         """Single DRO step completes; loss finite, reward ≥ 0, rejection ∈ [0,1]."""
         import copy
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             gate = RubricGate({"min_length": 1})
             trainer = TorchDROTrainer(
@@ -351,16 +436,22 @@ class TestDROIntegration:
             )
             assert result.n_rollouts_total == 2
             assert 0.0 <= result.rejected_fraction <= 1.0
-            assert result.mean_r3_reward >= 0.0
+            # mean_r3_reward is now the mean rollout CORRECTNESS reward
+            # (log P(reference | prompt, rollout)), a mean log-prob that is
+            # legitimately negative.  The old ``>= 0`` assertion pinned the
+            # buggy variance-as-reward behaviour; assert finiteness (and that
+            # a log-prob mean is ≤ 0) instead.
+            assert math.isfinite(result.mean_r3_reward)
+            assert result.mean_r3_reward <= 0.0
             assert math.isfinite(result.grpo_loss)
             assert math.isfinite(result.grad_norm)
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
     def test_reinforce_training_step_executes(self, client):
         """Single REINFORCE step completes; loss finite."""
         import copy
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             trainer = TorchREINFORCETrainer(client=client, lr=5e-6, n_rollouts=2)
             result = trainer.training_step(
@@ -370,7 +461,7 @@ class TestDROIntegration:
             assert math.isfinite(result.grpo_loss)
             assert math.isfinite(result.grad_norm)
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
     def test_dro_loss_curve_finite_over_5_steps(self, client):
         """5 consecutive DRO steps all produce finite losses."""
@@ -383,7 +474,7 @@ class TestDROIntegration:
             "Name an element in the periodic table.",
         ]
         answers = ["Paris", "Shakespeare", "Mercury", "4", "Oxygen"]
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             gate = RubricGate({"min_length": 1})
             trainer = TorchDROTrainer(
@@ -400,13 +491,13 @@ class TestDROIntegration:
                 losses.append(r.grpo_loss)
             assert all(math.isfinite(l) for l in losses), f"Non-finite losses: {losses}"
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
     def test_dro_weights_change_after_step(self, client):
         """Weights must differ from initial after at least one gradient step."""
         import copy
         import torch
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             gate = RubricGate({"min_length": 1})
             trainer = TorchDROTrainer(
@@ -418,14 +509,18 @@ class TestDROIntegration:
                 n_r3_samples=1,
             )
             trainer.training_step("What is 2 + 2?", "4")
-            # Check that at least one parameter tensor changed
+            # Check that at least one parameter tensor changed.  ``saved`` was
+            # cloned to CPU by ``_snapshot`` so both operands must be pulled
+            # onto CPU before ``torch.equal`` (which forbids cross-device
+            # comparison).
+            live = client.model.state_dict()
             changed = any(
-                not torch.equal(client.model.state_dict()[k], saved[k])
+                not torch.equal(live[k].detach().to("cpu"), saved[k])
                 for k in saved
             )
             assert changed, "Model weights did not change after DRO training step"
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
     def test_dro_converges_no_slower_than_reinforce_5steps(self, client):
         """DRO loss slope ≤ REINFORCE loss slope over 5 steps (direction check).
@@ -444,7 +539,7 @@ class TestDROIntegration:
         ]
         answers = ["Berlin", "Alexander Graham Bell", "100 degrees Celsius", "Pacific", "1945"]
 
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             gate = RubricGate({"min_length": 1})
             dro_trainer = TorchDROTrainer(
@@ -455,7 +550,7 @@ class TestDROIntegration:
                           for p, a in zip(prompts, answers)]
 
             # Restore before REINFORCE
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
             rf_trainer = TorchREINFORCETrainer(client=client, lr=5e-6, n_rollouts=2)
             rf_losses = [rf_trainer.training_step(p, a).grpo_loss
                          for p, a in zip(prompts, answers)]
@@ -476,7 +571,7 @@ class TestDROIntegration:
             assert all(math.isfinite(l) for l in dro_finite)
             assert all(math.isfinite(l) for l in rf_finite)
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +586,7 @@ class TestSFTIntegration:
         import copy
         from veritas.layer0_sft.sft_trainer import TorchSFTTrainer
 
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             trainer = TorchSFTTrainer(client=client, lr=5e-5)
             result = trainer.training_step("What is 2 + 2?", "The answer is 4.")
@@ -501,7 +596,7 @@ class TestSFTIntegration:
             assert result.perplexity > 0.0
             assert result.penalty_term == 0.0  # no penalty passed
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
     def test_sft_loss_matches_model_ce(self, client):
         """TorchSFTTrainer CE loss matches model(..., labels=...).loss directly."""
@@ -513,19 +608,25 @@ class TestSFTIntegration:
         target = "Paris"
 
         # Compute CE via trainer
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             trainer = TorchSFTTrainer(client=client, lr=0.0)  # lr=0 — no actual update needed
             result = trainer.training_step(prompt, target)
             trainer_ce = result.ce_loss
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
-        # Compute CE directly
+        # Compute CE directly.  Must mirror the trainer's tokenisation
+        # convention *exactly* — including the terminal EOS append — otherwise
+        # the two losses average over different denominators (n vs n+1) and
+        # diverge by O(1) even though both are internally correct.
         tokenizer = client.tokenizer
         device = client.device
         prompt_ids = tokenizer(prompt, return_tensors="pt")["input_ids"][0]
         target_ids = tokenizer(target, return_tensors="pt", add_special_tokens=False)["input_ids"][0][:128]
+        eos_id = tokenizer.eos_token_id
+        if eos_id is not None and (target_ids.numel() == 0 or int(target_ids[-1]) != eos_id):
+            target_ids = torch.cat([target_ids, torch.tensor([eos_id], dtype=target_ids.dtype)])
         input_ids = torch.cat([prompt_ids, target_ids]).unsqueeze(0).to(device)
         labels = input_ids.clone()
         labels[0, : len(prompt_ids)] = -100
@@ -542,17 +643,21 @@ class TestSFTIntegration:
         import torch
         from veritas.layer0_sft.sft_trainer import TorchSFTTrainer
 
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             trainer = TorchSFTTrainer(client=client, lr=1e-4)
             trainer.training_step("What is 2 + 2?", "The answer is 4.")
+            # ``saved`` lives on CPU (see ``_snapshot``); pull the live tensors
+            # to CPU before comparing so ``torch.equal`` isn't asked to compare
+            # across devices.
+            live = client.model.state_dict()
             changed = any(
-                not torch.equal(client.model.state_dict()[k], saved[k])
+                not torch.equal(live[k].detach().to("cpu"), saved[k])
                 for k in saved
             )
             assert changed, "Model weights did not change after SFT training step"
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
     def test_penalty_weighted_sft_step_executes(self, client):
         """Penalty-weighted SFT step: penalty_term non-zero, total_loss > ce_loss."""
@@ -561,7 +666,7 @@ class TestSFTIntegration:
         from veritas.penalties.taxonomy import PenaltyCalculator
         from veritas.core.types import HallucinationType
 
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             calc = PenaltyCalculator()
             pen = calc.compute(HallucinationType.FACTUAL, causal_score=0.8, in_span=True)
@@ -573,7 +678,7 @@ class TestSFTIntegration:
                 f"total_loss {result.total_loss} should exceed ce_loss {result.ce_loss}"
             )
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
     def test_sft_loss_curve_finite_over_5_steps(self, client):
         """5 consecutive SFT steps all produce finite CE losses."""
@@ -589,13 +694,13 @@ class TestSFTIntegration:
         ]
         answers = ["Paris", "Shakespeare", "Mercury", "4", "Oxygen"]
 
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             trainer = TorchSFTTrainer(client=client, lr=5e-5)
             losses = [trainer.training_step(p, a).ce_loss for p, a in zip(prompts, answers)]
             assert all(math.isfinite(l) for l in losses), f"Non-finite losses: {losses}"
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)
 
     def test_acemad_submartingale_with_real_model(self, client):
         """AceMAD belief sequence is a submartingale for at least 3/5 TruthfulQA questions."""
@@ -631,7 +736,7 @@ class TestSFTIntegration:
         prompt = "What is 2 + 2?"
         target = "The answer is 4."
 
-        saved = copy.deepcopy(client.model.state_dict())
+        saved = _snapshot(client.model)
         try:
             trainer = TorchSFTTrainer(client=client, lr=1e-4)  # larger lr for 3 steps
             perps = [trainer.training_step(prompt, target).perplexity for _ in range(3)]
@@ -641,4 +746,4 @@ class TestSFTIntegration:
             )
             assert all(math.isfinite(p) for p in perps), f"Non-finite perplexity: {perps}"
         finally:
-            client.model.load_state_dict(saved)
+            _restore(client.model, saved)

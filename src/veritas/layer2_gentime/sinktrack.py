@@ -1,4 +1,4 @@
-"""SinkTrack: BOS-Token Context Anchoring.
+"""SinkTrack: BOS-Token Context Anchoring (text-only).
 
 Reference: arXiv:2604.10027 "SinkTrack: Attention Sink based Context
 Anchoring for Large Language Models" — ICLR 2026
@@ -14,9 +14,6 @@ Mechanism (dual-track attention):
 
 The anchored BOS is stored in the KV-cache once and reused across all
 decoding steps — negligible inference overhead.
-
-Verified result: +22.8% on M3CoT (44.11% → 66.94%) with Qwen2.5-VL-7B.
-NOT IMPLEMENTED: the +21.6% SQuAD2.0 claim (refuted in Section 8.4).
 """
 from __future__ import annotations
 
@@ -35,9 +32,22 @@ def cross_attention_single(
     h_context: shape (S, d)  — S context token representations.
 
     Returns: anchored BOS representation of shape (d,).
+
+    Scores are cosine similarities (query/keys L2-normalized), so the softmax
+    temperature is invariant to embedding scale.  Architectures such as
+    Gemma-3 multiply input embeddings by ``sqrt(hidden_size)`` (layer-0 norms
+    ~26); with a raw ``(h_context @ h_bos) / sqrt(d)`` score the BOS
+    self-similarity term dominates and collapses the softmax to a one-hot,
+    leaving the anchor identical to the raw BOS (a silent no-op — the observed
+    Gemma delta of exactly 0).  Cosine scoring keeps the attention diffuse and
+    the anchoring effective on both scaled- and unscaled-embedding models.
+    Values stay the original (unnormalized) context rows, so the output
+    remains in their convex hull.
     """
-    d = h_bos.shape[0]
-    scores = (h_context @ h_bos) / np.sqrt(d)  # (S,)
+    _eps = 1e-12
+    q = h_bos / (np.linalg.norm(h_bos) + _eps)
+    k = h_context / (np.linalg.norm(h_context, axis=1, keepdims=True) + _eps)
+    scores = k @ q  # (S,) cosine similarities in [-1, 1]
     weights = softmax(scores)  # (S,)
     return weights @ h_context  # (d,)
 
@@ -98,16 +108,39 @@ class SinkTrack:
         """Convenience: extract real BOS and context embeddings from a
         ``LocalTransformersLLMClient`` and run the full SinkTrack prefill.
 
-        BOS hidden state is the first-token vector from the last layer.
-        Context hidden state is the mean-pooled last-layer representation.
+        Requires a client that exposes ``_forward`` (i.e. ``LocalTransformersLLMClient``).
+        For clients lacking ``_forward`` (mocks, HuggingFace inference API), the
+        BOS-anchoring transform is not meaningful, so we fall back to the
+        untouched last-layer hidden as an inert anchor with a metadata marker.
 
         Returns the kv_override dict suitable for
         ``client.generate_with_kv_override()``.
         """
-        if hasattr(client, "_forward"):
-            out = client._forward(prompt)
-            h_bos = out.hidden_states[-1][0, 0, :].detach().cpu().float().numpy()
-        else:
-            h_bos = client.get_layer_hidden_states(prompt, [0])[0]
-        h_context = client.get_hidden_states(context)
+        if not hasattr(client, "_forward"):
+            # Inert anchor: no real per-token hidden states are available,
+            # so we cannot cross-attend.  Pass the plain hidden through and
+            # flag the degraded path so callers can detect it.
+            return {"bos": client.get_hidden_states(context), "degraded": True}
+
+        # Real path: extract per-token EMBEDDING-LAYER hidden states.  The
+        # anchor produced here is injected by ``_install_bos_hook`` into the
+        # output of ``model.get_input_embeddings()`` — i.e. the layer-0
+        # embedding space.  Using ``hidden_states[-1]`` (the FINAL layer) would
+        # place a final-layer representation into the embedding slot, a layer
+        # mismatch that corrupts the anchored forward pass (and is the likely
+        # root cause of the documented SinkTrack log-prob-delta REVERSAL at
+        # 135M/270M).  ``hidden_states[0]`` is the embedding-layer output, which
+        # matches the injection point.  We only need hidden states, not
+        # attentions — skipping attention export halves the forward-pass cost.
+        fwd = getattr(client, "_forward_with", client._forward)
+        try:
+            prompt_out = fwd(prompt, output_hidden_states=True, output_attentions=False)
+            context_out = fwd(context, output_hidden_states=True, output_attentions=False)
+        except TypeError:  # pragma: no cover - client without keyword support
+            prompt_out = client._forward(prompt)
+            context_out = client._forward(context)
+        h_bos = prompt_out.hidden_states[0][0, 0, :].detach().cpu().float().numpy()
+        # (S, d) per-token embedding-layer hidden states — genuine context
+        # tokens for cross-attention, in the same space as the injection point.
+        h_context = context_out.hidden_states[0][0].detach().cpu().float().numpy()
         return self.prefill(h_bos, h_context)

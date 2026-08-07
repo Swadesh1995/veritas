@@ -2,14 +2,13 @@
 
 Reference: Section 6 of the framework paper.
 
-Five hallucination types with distinct detection mechanisms and penalty
-structures:
+Four hallucination types with distinct detection mechanisms and penalty
+structures (VERITAS is a text-only framework):
 
   Type 1 FACTUAL    — contradiction of verifiable world knowledge
   Type 2 LOGICAL    — internal inconsistency / broken CoT reasoning
-  Type 3 ATTRIBUTION — hallucinated / unsupportive citations (HalluCitations)
-  Type 4 MULTIMODAL  — fabricating objects/relations unverified by image
-  Type 5 MECHANISTIC — heterogeneous internal mechanism (FLaG-detected)
+  Type 3 ATTRIBUTION — hallucinated / unsupportive citations
+  Type 4 MECHANISTIC — heterogeneous internal mechanism (FLaG-detected)
 
 Penalty formula (HART-derived):
   Penalty(t) = -λ_m · 1[t ∈ [s, e]] · CausalScore(t, m)
@@ -28,7 +27,6 @@ PENALTY_WEIGHTS: dict[HallucinationType, float] = {
     HallucinationType.FACTUAL: 1.0,      # High — verifiable violation
     HallucinationType.LOGICAL: 0.7,      # Medium — internal inconsistency
     HallucinationType.ATTRIBUTION: 1.0,  # High — total rollout rejection level
-    HallucinationType.MULTIMODAL: 0.8,   # Cross-modal divergence
     HallucinationType.MECHANISTIC: 0.5,  # Mechanism-specific (routed by FLaG)
 }
 
@@ -89,6 +87,14 @@ class PenaltyCalculator:
     def attribution_rejection(self, hallucination_type: HallucinationType) -> bool:
         """Return True if the hallucination type warrants full rollout rejection.
 
-        Attribution hallucinations (Type 3) trigger total rollout rejection.
+        Attribution hallucinations (Type 3 in the framework paper, Section 6)
+        trigger *total rollout rejection* — the SFT/RL trainer is expected to
+        drop the sample or zero its loss weight when this returns True.
+
+        This helper is exposed as a public surface for downstream consumers
+        (RL loops, evaluation runners) that gate rollouts on attribution
+        classifier output.  It is currently exercised only by the unit tests
+        in this repository — production wiring is intentionally left to the
+        trainer that owns the rollout lifecycle.
         """
         return hallucination_type == HallucinationType.ATTRIBUTION

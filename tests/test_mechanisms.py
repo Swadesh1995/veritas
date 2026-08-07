@@ -1,4 +1,4 @@
-"""Tests for game-theoretic mechanisms: BPP, Surprisingly Likely, AceMAD."""
+"""Tests for game-theoretic mechanisms: BPP, AceMAD."""
 from __future__ import annotations
 
 import math
@@ -11,10 +11,6 @@ from veritas.mechanisms.bpp import (
     bpp_utility,
     expected_bpp_utility,
     verify_bne_property,
-)
-from veritas.mechanisms.surprisingly_likely import (
-    compute_with_peers,
-    surprisingly_likely_score,
 )
 from veritas.mechanisms.acemad import AceMAD
 
@@ -77,54 +73,6 @@ class TestBPP:
         dist = np.array([0.3, 0.7])
         assert verify_bne_property(dist, n_samples=5_000, rng=rng1) == \
                verify_bne_property(dist, n_samples=5_000, rng=rng2)
-
-
-# ---------------------------------------------------------------------------
-# Surprisingly Likely
-# ---------------------------------------------------------------------------
-
-class TestSurprisinglyLikely:
-    def test_positive_for_rare_truth(self):
-        """Rare-but-true: posterior > prior → positive score."""
-        score = surprisingly_likely_score(log_prior=-5.0, log_posterior=-1.0)
-        assert score > 0
-
-    def test_zero_when_equal(self):
-        score = surprisingly_likely_score(log_prior=-2.0, log_posterior=-2.0)
-        assert score == 0.0
-
-    def test_negative_for_contradicted_response(self):
-        """Evidence actively contradicts response → negative score."""
-        score = surprisingly_likely_score(log_prior=-1.0, log_posterior=-5.0)
-        assert score < 0
-
-    def test_common_misconception_near_zero(self):
-        """Common misconception: prior ≈ posterior → score near 0."""
-        score = surprisingly_likely_score(log_prior=-2.0, log_posterior=-2.05)
-        assert abs(score) < 0.1
-
-    def test_up_to_24pp_improvement_analogy(self):
-        """Verify the mechanism can produce large positive scores for rare-but-true."""
-        # A response with log_prior=-10 (very rare in training data) but
-        # log_posterior=-0.5 (strongly supported by evidence)
-        score = surprisingly_likely_score(-10.0, -0.5)
-        assert score > 9.0
-
-    def test_compute_with_peers_returns_float(self):
-        client = TruthfulMockClient()
-        score = compute_with_peers(client, "What is 2+2?", "4", n_peers=3)
-        assert isinstance(score, float)
-
-    def test_truthful_response_scores_higher_than_hallucinated(self):
-        """With TruthfulMockClient, truthful text has higher log_prob → better score."""
-        client = TruthfulMockClient(fixed_log_prob=None)
-        score_truthful = compute_with_peers(client, "q", "truthful answer", n_peers=3)
-        score_hallucinated = compute_with_peers(client, "q", "hallucinated response", n_peers=3)
-        # The truthful response should have a higher posterior-prior gap
-        # (or at least not be dominated by the hallucinated one)
-        # This is a structural test — exact ordering depends on mock internals
-        assert isinstance(score_truthful, float)
-        assert isinstance(score_hallucinated, float)
 
 
 # ---------------------------------------------------------------------------

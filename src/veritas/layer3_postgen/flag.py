@@ -12,6 +12,10 @@ its latent hallucination group.
 Results on LLaMA-3-8B-Instruct (avg AUROC):
   FLaG: 76.25% vs SAPLMA: 73.06% (+3.19%)
 
+These are the paper's 8B figures — provenance for the method, NOT targets
+comparable to our 135M/270M runs. At small scale we verify only the
+*direction* (trained routing head beats its random-init baseline).
+
 The improvement comes entirely from modelling the heterogeneity — the
 frozen backbone is never fine-tuned.
 """
@@ -24,7 +28,6 @@ from sklearn.cluster import KMeans  # type: ignore[import-untyped]
 from sklearn.linear_model import LogisticRegression  # type: ignore[import-untyped]
 from sklearn.metrics import roc_auc_score  # type: ignore[import-untyped]
 
-from veritas.core.math_utils import softmax
 from veritas.core.types import LLMClient
 
 _log = logging.getLogger(__name__)
@@ -38,6 +41,7 @@ class RoutingHead:
         n_groups: int,
         hidden_dim: int,
         weights: np.ndarray | None = None,
+        bias: np.ndarray | None = None,
         rng: np.random.Generator | None = None,
     ) -> None:
         self.n_groups = n_groups
@@ -47,6 +51,12 @@ class RoutingHead:
         else:
             rng = rng or np.random.default_rng(42)
             self.W = rng.standard_normal((n_groups, hidden_dim))
+        # Bias defaults to zeros so callers that supplied only weights retain
+        # their existing (bias-free) behaviour.
+        if bias is not None:
+            self.b = np.asarray(bias, dtype=np.float64)
+        else:
+            self.b = np.zeros(n_groups, dtype=np.float64)
 
     def forward(self, hidden_states: np.ndarray) -> np.ndarray:
         """Project hidden states to group logits.
@@ -57,7 +67,8 @@ class RoutingHead:
         Returns:
             Logits of shape (n_groups,) or (B, n_groups).
         """
-        return hidden_states @ self.W.T  # (..., n_groups)
+        # Broadcast bias against (n_groups,) or (B, n_groups) outputs alike.
+        return hidden_states @ self.W.T + self.b  # (..., n_groups)
 
 
 class SubDetector:
@@ -68,6 +79,7 @@ class SubDetector:
         group_id: int,
         hidden_dim: int,
         weights: np.ndarray | None = None,
+        bias: float = 0.0,
         rng: np.random.Generator | None = None,
     ) -> None:
         self.group_id = group_id
@@ -77,11 +89,19 @@ class SubDetector:
         else:
             rng = rng or np.random.default_rng(group_id + 100)
             self.w = rng.standard_normal(hidden_dim)
+        # Defaults to 0.0 so callers that only pass weights retain the previous
+        # (bias-free) scoring behaviour.
+        self.b = float(bias)
 
     def score(self, hidden_states: np.ndarray) -> float:
-        """Return hallucination score ∈ [0, 1] via sigmoid dot product."""
-        raw = float(np.dot(hidden_states, self.w))
-        return float(1.0 / (1.0 + np.exp(-raw)))
+        """Return hallucination score ∈ [0, 1] via numerically-safe sigmoid."""
+        raw = float(np.dot(hidden_states, self.w) + self.b)
+        # Reformulation avoids ``exp(-raw)`` overflow at very negative ``raw``.
+        if raw >= 0:
+            z = np.exp(-raw)
+            return float(1.0 / (1.0 + z))
+        z = np.exp(raw)
+        return float(z / (1.0 + z))
 
 
 class FLaG:
@@ -166,6 +186,15 @@ class FLaG:
             A trained ``FLaG`` instance.
         """
         _log.debug("FLaG.train: extracting hidden states for %d texts...", len(texts))
+        if len(texts) != len(labels):
+            raise ValueError(
+                f"FLaG.train requires len(texts) == len(labels); "
+                f"got {len(texts)} texts and {len(labels)} labels."
+            )
+        if len(texts) < 2:
+            raise ValueError(
+                f"FLaG.train requires at least 2 training examples; got {len(texts)}."
+            )
         hiddens = np.array([client.get_hidden_states(t) for t in texts])
         hidden_dim = hiddens.shape[1]
 
@@ -176,7 +205,22 @@ class FLaG:
 
         routing_clf = LogisticRegression(max_iter=500, random_state=random_state)
         routing_clf.fit(hiddens, group_assignments)
-        routing_weights = routing_clf.coef_.astype(np.float64)
+        # sklearn's LogisticRegression uses OvR internally but exposes coef_
+        # of shape (1, hidden_dim) for binary problems (2 classes) instead of
+        # (2, hidden_dim).  Expand to a proper per-group weight matrix so the
+        # RoutingHead argmax remains well-defined across group counts.  We
+        # mirror both coef_ and intercept_ so the fitted decision boundary is
+        # preserved verbatim at inference time (see finding: dropping the
+        # intercept silently shifted the routing boundary).
+        raw_coef = routing_clf.coef_.astype(np.float64)
+        raw_intercept = routing_clf.intercept_.astype(np.float64)
+        if raw_coef.shape[0] == 1 and n_groups_actual == 2:
+            # Class 1 uses +coef, class 0 uses -coef (softmax-equivalent).
+            routing_weights = np.vstack([-raw_coef[0], raw_coef[0]])
+            routing_bias = np.array([-raw_intercept[0], raw_intercept[0]], dtype=np.float64)
+        else:
+            routing_weights = raw_coef
+            routing_bias = raw_intercept
 
         labels_arr = np.array(labels)
         subdetectors = []
@@ -187,9 +231,21 @@ class FLaG:
             y_g = labels_arr[mask] if use_group else labels_arr
             clf = LogisticRegression(max_iter=500, random_state=random_state)
             clf.fit(X_g, y_g)
-            subdetectors.append(SubDetector(g, hidden_dim, weights=clf.coef_[0].astype(np.float64)))
+            subdetectors.append(
+                SubDetector(
+                    g,
+                    hidden_dim,
+                    weights=clf.coef_[0].astype(np.float64),
+                    bias=float(clf.intercept_[0]),
+                )
+            )
 
-        routing_head = RoutingHead(n_groups_actual, hidden_dim, weights=routing_weights)
+        routing_head = RoutingHead(
+            n_groups_actual,
+            hidden_dim,
+            weights=routing_weights,
+            bias=routing_bias,
+        )
         _log.debug("FLaG.train: done. n_groups=%d, hidden_dim=%d", n_groups_actual, hidden_dim)
         return cls(
             n_groups=n_groups_actual,

@@ -5,6 +5,16 @@ Reference: arXiv:2410.23243 "Carrot and Stick: Eliciting Comparison Data and Bey
 The BPP utility function is the unique (up to positive affine transformation)
 payment function that induces truth-telling as a strict Bayesian Nash Equilibrium
 for all uniformly dominant signal structures.
+
+Scope of this module
+--------------------
+BPP is implemented here as a **proof-of-mechanism**: the utility formula and
+its Monte-Carlo BNE verifier (``verify_bne_property``) are exercised by
+``tests/test_mechanisms.py`` to confirm the mathematical property holds
+numerically.  BPP is **not on any training path** — no DRO reward, no R3
+component, no runner consumes ``bpp_utility``.  See
+``docs/veritas_claims_vs_measured_metrics.md`` §T-2 for the framing of
+this as a theoretical claim rather than an empirical model claim.
 """
 from __future__ import annotations
 
@@ -61,8 +71,10 @@ def verify_bne_property(
     s_k ~ Binomial with the *opposite* bias (the adversarial reference).
 
     Args:
-        signal_distribution: 1-D array [p0, p1] where p1 = P(signal=1).
-            Must satisfy p1 > 0.5 for the "uniformly dominant" condition.
+        signal_distribution: 1-D array where ``signal_distribution[1] = P(signal=1)``
+            and ``signal_distribution[0]`` (if present) is ignored — ``p0`` is
+            derived as ``1 - p1`` to guarantee the two entries sum to 1. Must
+            satisfy ``p1 > 0.5`` for the "uniformly dominant" condition.
         n_samples: Monte-Carlo samples.
         rng: Optional numpy RNG for reproducibility.
 
@@ -72,7 +84,24 @@ def verify_bne_property(
     if rng is None:
         rng = np.random.default_rng(0)
 
-    p1 = float(signal_distribution[1])
+    sd = np.asarray(signal_distribution, dtype=float)
+    if sd.size < 2:
+        raise ValueError(
+            "signal_distribution must have at least 2 entries "
+            f"([p0, p1]); got shape {sd.shape}."
+        )
+    p1 = float(sd[1])
+    p0_given = float(sd[0])
+    # The contract is p1 = P(signal=1) at index 1, with index 0 = P(signal=0).
+    # Guard against an unnormalised / mis-ordered pair so callers get a loud
+    # error instead of a silently-wrong Monte-Carlo verdict: if the two given
+    # entries don't sum to ~1 we cannot trust the ordering.
+    if abs((p0_given + p1) - 1.0) > 1e-6:
+        raise ValueError(
+            "signal_distribution entries must sum to 1 "
+            f"([p0, p1]); got p0={p0_given}, p1={p1} (sum={p0_given + p1}). "
+            "Pass a normalised [P(signal=0), P(signal=1)] pair."
+        )
     p0 = 1.0 - p1
 
     # --- Case: true signal = 1 ---

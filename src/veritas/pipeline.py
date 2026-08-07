@@ -11,8 +11,8 @@ and are not part of the inference pipeline.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
-from typing import Any
 
 import numpy as np
 
@@ -23,6 +23,8 @@ from veritas.layer2_gentime.sinktrack import SinkTrack
 from veritas.layer3_postgen.flag import FLaG
 from veritas.layer3_postgen.hart import HART, AttributionResult
 from veritas.layer3_postgen.peg import PeerElicitationGame
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -39,7 +41,11 @@ class PipelineResult:
     attribution: AttributionResult | None = None
     # Metadata
     layer2_used_sinktrack: bool = False
+    # Heads ART actually masked (union across shallow layers, deduped/sorted).
+    # When the client has no `.model` (mocks/remote), this holds the pre-hoc
+    # shallow-mean estimate instead and `layer2_art_applied` is False.
     layer2_uniform_heads: list[int] = field(default_factory=list)
+    layer2_art_applied: bool = False   # True iff ART hooks were actually registered
 
 
 class InferencePipeline:
@@ -63,7 +69,7 @@ class InferencePipeline:
         *,
         abstention_threshold: float = 0.3,
         abstain_reward: float = 0.5,
-        sinktrack_enabled: bool = True,
+        sinktrack_enabled: bool = False,
         art_enabled: bool = True,
         art_window: int = 3,
         art_entropy_threshold: float = 0.8,
@@ -72,6 +78,16 @@ class InferencePipeline:
         peg_n_peers: int = 2,
         use_real_patching: bool = True,
     ) -> None:
+        """InferencePipeline default configuration.
+
+        ``sinktrack_enabled`` defaults to ``False`` starting with the small-
+        model recalibration: at 135M/270M SinkTrack REVERSES the log-prob
+        delta on both TruthfulQA and TriviaQA
+        (see ``docs/veritas_claims_vs_measured_metrics.md``).  The module
+        remains available as an opt-in diagnostic (``sinktrack_enabled=True``)
+        so we can reproduce the reversal finding; do NOT enable it in the
+        default inference stack.
+        """
         self.client = client
         self.use_real_patching = use_real_patching
 
@@ -125,14 +141,53 @@ class InferencePipeline:
             n_shallow = max(1, attn_weights.shape[0] // 2)
             shallow_attn = attn_weights[:n_shallow]
             mean_attn = shallow_attn.mean(axis=0)  # (n_heads, S, S)
-            layer2_uniform_heads = self._art.identify_uniform_heads(
+            # Pre-hoc estimate (mean over shallow layers) — only used to decide
+            # WHETHER to attempt masking.  The heads actually masked are
+            # re-identified per layer inside apply_to_model and reported below,
+            # so the metadata describes what was applied, not this estimate.
+            candidate_uniform_heads = self._art.identify_uniform_heads(
                 mean_attn, self._art_entropy_threshold
             )
             # Apply local-window mask hooks to flagged heads before generation
-            if layer2_uniform_heads and hasattr(self.client, "model"):
-                art_handles = self._art.apply_to_model(
-                    self.client.model, shallow_attn
-                )
+            if candidate_uniform_heads:
+                if hasattr(self.client, "model"):
+                    art_handles = self._art.apply_to_model(
+                        self.client.model,
+                        shallow_attn,
+                        entropy_threshold=self._art_entropy_threshold,
+                    )
+                    # Report the union of per-layer heads ART actually masked
+                    # (deduped, sorted) and set the applied flag based on
+                    # whether any hook was registered — not merely on the
+                    # pre-hoc estimate having been non-empty.
+                    masked = self._art.last_masked_heads
+                    layer2_uniform_heads = sorted(
+                        {h for heads in masked.values() for h in heads}
+                    )
+                    layer2_art_applied = len(art_handles) > 0
+                    if not layer2_art_applied:
+                        _log.warning(
+                            "ART's shallow-mean estimate flagged %d head(s) but "
+                            "per-layer re-identification masked none; no hooks "
+                            "were registered.",
+                            len(candidate_uniform_heads),
+                        )
+                else:
+                    # Protocol-only clients (mocks, remote APIs) can't accept
+                    # forward hooks — surface this so callers don't mistake
+                    # identified heads for masked ones.
+                    layer2_art_applied = False
+                    layer2_uniform_heads = list(candidate_uniform_heads)
+                    _log.warning(
+                        "ART identified %d uniform head(s) but client %s "
+                        "has no `.model` attribute; hooks were NOT applied.",
+                        len(candidate_uniform_heads),
+                        type(self.client).__name__,
+                    )
+            else:
+                layer2_art_applied = False
+        else:
+            layer2_art_applied = False
 
         try:
             if self._sinktrack is not None and context:
@@ -160,7 +215,25 @@ class InferencePipeline:
 
         # Per-token hidden states for HART (use layer-wise if available)
         token_hiddens = self._get_token_hiddens(response.text, len(tokens))
-        hal_scores_per_token = np.array([hal_score] * len(tokens))
+        # Per-token hallucination score derived from the L2 norm of each
+        # token's hidden state, then scaled by the sequence-level FLaG score.
+        # Constant scores would collapse HART's Kadane span search to the
+        # trivial "whole sequence" answer, so on a flat norm profile we fall
+        # back to a *small deterministic centering* (positional taper) that
+        # still lets Stage 1 return a non-degenerate span.
+        per_token_norms = np.linalg.norm(token_hiddens, axis=-1)
+        norm_range = per_token_norms.max() - per_token_norms.min()
+        if norm_range < 1e-9:
+            # Deterministic taper — highest weight in the middle third —
+            # matches the empirical prior that hallucinated content most often
+            # lands mid-response after a plausible-looking opener.
+            n = len(tokens)
+            taper = np.abs(np.arange(n) - (n - 1) / 2.0)
+            taper = 1.0 - taper / max(taper.max(), 1.0)
+            hal_scores_per_token = hal_score * (taper - taper.mean())
+        else:
+            centred = per_token_norms - per_token_norms.mean()
+            hal_scores_per_token = hal_score * centred / (norm_range + 1e-9)
 
         attribution = self._hart.trace(
             tokens,
@@ -169,9 +242,13 @@ class InferencePipeline:
             client=self.client if self.use_real_patching else None,
         )
 
-        # PEG verification
-        peer_response = self.client.generate(query, temperature=1.2).text
-        peg_score = self._peg.compute_pmi_reward(response.text, peer_response, self.client)
+        # PEG verification.  ``mean_pmi`` behaves per the PEG mode: in the
+        # default ``mode='dola'`` it returns the single-model DoLa contrastive
+        # log-prob and ``peg_n_peers`` is IGNORED (no peers are sampled); only
+        # in legacy ``mode='peg'`` does it average PMI over ``peg_n_peers``
+        # sampled peers.  The pipeline constructs ``PeerElicitationGame`` with
+        # its default mode, so at 135M/270M this is the DoLa path.
+        peg_score = self._peg.mean_pmi(response.text, query, self.client)
 
         return PipelineResult(
             query=query,
@@ -183,6 +260,7 @@ class InferencePipeline:
             attribution=attribution,
             layer2_used_sinktrack=layer2_sinktrack_used,
             layer2_uniform_heads=layer2_uniform_heads,
+            layer2_art_applied=layer2_art_applied,
         )
 
     def _get_token_hiddens(self, text: str, n_tokens: int) -> np.ndarray:
@@ -191,7 +269,6 @@ class InferencePipeline:
         If the client supports layer-wise extraction we use the last layer;
         otherwise we replicate the mean-pooled state for each token position.
         """
-        hidden_dim = getattr(self.client, "hidden_dim", 64)
         # Try to get token-level states via forward pass
         if hasattr(self.client, "_forward"):
             try:

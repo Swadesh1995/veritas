@@ -68,16 +68,24 @@ class TestSinkTrack:
         assert out.shape == (d,)
 
     def test_cross_attention_weights_sum_to_one(self):
-        """The attention weights in the cross-attention must sum to 1."""
+        """The attention output must lie in the convex hull of the context rows.
+
+        With ``h_ctx = np.eye(d)[:4]`` (four standard-basis rows), the softmax
+        of the attention scores is a probability distribution, so the output
+        vector must have (a) each entry in [0, 1], and (b) the entries of the
+        first four components summing to exactly 1 (the weights themselves).
+        """
         d = 16
         h_bos = np.ones(d)
-        h_ctx = np.eye(d)[:4]  # 4 context tokens
-        # We can't directly inspect weights, but the output must be in the convex
-        # hull of the context rows
+        h_ctx = np.eye(d)[:4]
         out = cross_attention_single(h_bos, h_ctx)
-        # Output should be some convex combination of h_ctx rows
-        # so all entries should be ≥ 0 (rows of h_ctx = standard basis → no negative)
-        assert np.all(out >= -1e-9)
+        # First four entries are the softmax weights over context rows.
+        weights = out[:4]
+        assert np.all(weights >= -1e-9)
+        assert np.all(weights <= 1.0 + 1e-9)
+        assert abs(float(weights.sum()) - 1.0) < 1e-9
+        # Remaining components are zero — h_ctx has no support there.
+        assert np.all(np.abs(out[4:]) < 1e-9)
 
 
 # ---------------------------------------------------------------------------

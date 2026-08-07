@@ -9,7 +9,6 @@ import pytest
 from veritas.core.llm_client import MockLLMClient, TruthfulMockClient
 from veritas.core.math_utils import (
     brier_score,
-    cross_entropy_loss,
     entropy,
     log_softmax,
     pmi,
@@ -42,13 +41,24 @@ class TestTypes:
         )
         assert report.hallucination_type == HallucinationType.FACTUAL
         assert report.score == 0.9
-        assert report.span is None
+        assert report.mechanism is None
         assert report.evidence == []
+
+    def test_hallucination_report_has_no_span_field(self):
+        """Span info lives on ``AttributionResult`` (HART), not on the report."""
+        report = HallucinationReport(
+            hallucination_type=HallucinationType.FACTUAL, score=0.5,
+        )
+        assert not hasattr(report, "span")
 
     def test_hallucination_type_enum(self):
         assert HallucinationType.FACTUAL.value == 1
-        assert HallucinationType.MECHANISTIC.value == 5
-        assert len(HallucinationType) == 5
+        assert HallucinationType.MECHANISTIC.value == 4
+        assert len(HallucinationType) == 4
+
+    def test_no_multimodal_hallucination_type(self):
+        """VERITAS is text-only — MULTIMODAL must not be a member of the enum."""
+        assert not hasattr(HallucinationType, "MULTIMODAL")
 
     def test_llm_client_protocol(self):
         client = MockLLMClient()
